@@ -94,6 +94,15 @@ def is_excluded(b14, c14):
     return text.strip() == EXCLUDED_ANESTHESIA
 
 
+def timing_line(items):
+    """[(名前, 秒または None[, 後ろに付ける注記]), ...] から計測の表示を 1 行作る（測れなかった区切りは -）。"""
+    parts = []
+    for name, secs, *note in items:
+        value = "-" if secs is None else f"{secs:.1f}"
+        parts.append(f"{name} {value}{''.join(note)}")
+    return "  [計測] " + " / ".join(parts) + " 秒"
+
+
 def content_hash(values):
     """セルの値（Range.Value の入れ子のタプル）から内容の指紋を作る。"""
     return hashlib.sha256(repr(values).encode("utf-8")).hexdigest()
@@ -313,6 +322,11 @@ class Pending:
         self.last_hash = None
         self.stable = 0
         self.failures = 0
+        # 計測（time.monotonic の時刻と秒数）
+        self.found = time.monotonic()  # 見張りがこのブックを見つけた時刻
+        self.ready = None       # 書き込み完了とみなした時刻
+        self.save_secs = None   # SaveCopyAs にかかった秒数
+        self.close_secs = None  # ブックを閉じて Excel を終了するまでの秒数
 
 
 class Watcher:
@@ -331,6 +345,7 @@ class Watcher:
         self.repeated = False   # 直前と同じ内容が開いた（一覧の終わり）
         self.finished = 0       # 保存・飛ばし・終わりの判定のどれかで片付けたブックの数
         self.last_done = None   # 最後に片付けた Excel ウィンドウ
+        self.last_pending = None  # 最後に片付けたブック（計測の表示に使う）
 
     def poll(self):
         from inspect_ui import excel_app_from_window
@@ -361,7 +376,7 @@ class Watcher:
             self.check(hwnd, p)
 
     def done(self, hwnd, skip=False):
-        self.pending.pop(hwnd, None)
+        self.last_pending = self.pending.pop(hwnd, None)
         self.finished += 1
         self.last_done = hwnd
         if skip:  # 同じブックを何度も保存しないように、この Excel はもう見ない
@@ -381,6 +396,8 @@ class Watcher:
         p.last_hash, p.stable = update_stability(p.last_hash, p.stable, content_hash(values), ready)
         if p.stable < STABLE_COUNT:
             return
+        if p.ready is None:
+            p.ready = time.monotonic()
         if self.end_on_repeat and p.last_hash == self.last_seen:
             self.repeated = True  # 一覧の下の空いた行を右クリックすると、最後の患者がもう一度開く
             self.close(hwnd, p)
@@ -403,7 +420,9 @@ class Watcher:
         self.number = next_number(self.folder, self.number + 1)
         target = self.folder / file_name(self.number)
         try:
+            start = time.monotonic()
             call(lambda: p.wb.SaveCopyAs(str(target)))
+            p.save_secs = time.monotonic() - start
             if not target.exists():
                 raise OSError("保存したファイルが見つかりません")
         except Exception as e:  # noqa: BLE001
@@ -419,6 +438,7 @@ class Watcher:
 
     def close(self, hwnd, p):
         """ブックを保存せずに閉じ、ほかにブックがなければ Excel も終了する。"""
+        start = time.monotonic()
         try:
             call(lambda: p.wb.Close(False))  # 保存せずに閉じる（手で閉じるのと同じ）
         except Exception:  # noqa: BLE001
@@ -426,6 +446,7 @@ class Watcher:
             self.done(hwnd, skip=True)
             return
         self.quit_if_empty(hwnd, p.app)
+        p.close_secs = time.monotonic() - start
         self.done(hwnd)
 
     def quit_if_empty(self, hwnd, app):
@@ -523,6 +544,7 @@ def wait_dialog():
         time.sleep(POLL_SECONDS)
         dialog = find_dialog()
     time.sleep(DIALOG_SETTLE)
+    print(timing_line([("ダイアログが出てから一覧が埋まるまでの待ち", DIALOG_SETTLE)]))
     return dialog
 
 
@@ -637,13 +659,15 @@ def wait_finished(watcher, before):
 
 
 def wait_closed(hwnd):
+    """Excel の画面が消えるまで待つ。時間切れなら False。"""
     import win32gui
 
     end = time.monotonic() + CLOSE_TIMEOUT
     while hwnd and win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd):
         if time.monotonic() >= end:
-            return
+            return False
         time.sleep(POLL_SECONDS)
+    return True
 
 
 def capture(rect):
@@ -739,16 +763,19 @@ def auto_run(folder, dialog, grid, settings):
     import win32process
     from pywinauto import mouse
 
+    start = time.monotonic()
     bring_to_front(dialog)
     try:
         layout, total = read_rows(dialog, grid, settings)
     except ValueError as e:
         print(f"※ 患者一覧を読み取れませんでした（{e}）。")
         return None
+    print(timing_line([("一覧の読み取り", time.monotonic() - start)]))
     print(f"患者一覧: {total} 人分の行を見つけました。")
     watcher = Watcher(folder, end_on_repeat=True)
     pid = win32process.GetWindowThreadProcessId(dialog)[1]
     last_pos = None
+    timing = None  # 直前の患者の計測（次の行を右クリックしたときに「次の行へ」を足して表示する）
     for index in range(total):
         row = index + 1
         point = row_point(layout, win32gui.GetWindowRect(grid), index)
@@ -765,10 +792,16 @@ def auto_run(folder, dialog, grid, settings):
                 print(f"※ {row} 行目が別の画面に隠れているので止めました。")
                 break
         before, saved_before, excluded_before = watcher.finished, watcher.count, watcher.excluded
+        clicked = time.monotonic()
+        if timing is not None:
+            items, gone = timing
+            print(timing_line(items + [("次の行へ", clicked - gone)]))
+            timing = None
         mouse.right_click(coords=point)
         if not choose_preview(pid):
             print(f"※ {row} 行目で「{MENU_ITEM}」のメニューが出なかったので止めました。")
             break
+        chosen = time.monotonic()
         last_pos = cursor_pos()
         if not wait_finished(watcher, before):
             print(f"※ {row} 行目で、{EXCEL_TIMEOUT} 秒たっても Excel を保存できなかったので止めました。")
@@ -779,10 +812,30 @@ def auto_run(folder, dialog, grid, settings):
         if watcher.count == saved_before and watcher.excluded == excluded_before:  # 保存に失敗した（理由は表示済み）
             print(f"※ {row} 行目で止めました。")
             break
-        wait_closed(watcher.last_done)
+        closing = time.monotonic()
+        closed = wait_closed(watcher.last_done)
+        gone = time.monotonic()
+        timing = (patient_timing(watcher.last_pending, clicked, chosen, closing, gone, closed), gone)
     else:
         print(f"一覧の最後まで（{total} 人分）処理しました。")
+    if timing is not None:
+        print(timing_line(timing[0]))
     return watcher.count, watcher.excluded
+
+
+def patient_timing(p, clicked, chosen, closing, gone, closed):
+    """1 人分の計測の区切り（timing_line に渡す形）。時刻は time.monotonic の値。"""
+    found = p.found if p else None
+    ready = p.ready if p else None
+    return [
+        ("メニュー", chosen - clicked),
+        ("Excel が開くまで", None if found is None else found - chosen),
+        ("書き込み完了", None if found is None or ready is None else ready - found),
+        ("保存", p.save_secs if p else None),
+        ("閉じる", p.close_secs if p else None),
+        ("画面が消えるまで", gone - closing, "" if closed else "（時間切れ）"),
+        ("合計", gone - clicked),
+    ]
 
 
 def run(folder):
