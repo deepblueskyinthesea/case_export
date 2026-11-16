@@ -64,6 +64,7 @@ _NUMBERED_RE = re.compile(r"\d{3}\.xls", re.IGNORECASE)
 
 # Excel が取り込み中のときに返すエラー（少し待てば通る）
 BUSY_HRESULTS = {-2147418111, -2147417846}  # RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER
+busy_rejections = 0  # 計測：Excel に取り込み中と断られた回数（起動してからの通算）
 
 
 def numbered_files(folder):
@@ -94,13 +95,21 @@ def is_excluded(b14, c14):
     return text.strip() == EXCLUDED_ANESTHESIA
 
 
-def timing_line(items):
-    """[(名前, 秒または None[, 後ろに付ける注記]), ...] から計測の表示を 1 行作る（測れなかった区切りは -）。"""
+def timing_line(items, unit="秒"):
+    """[(名前, 値または None[, 後ろに付ける注記]), ...] から計測の表示を 1 行作る（測れなかった区切りは -）。
+
+    値は秒（小数第 1 位まで）か回数（整数のまま）。
+    """
     parts = []
-    for name, secs, *note in items:
-        value = "-" if secs is None else f"{secs:.1f}"
-        parts.append(f"{name} {value}{''.join(note)}")
-    return "  [計測] " + " / ".join(parts) + " 秒"
+    for name, value, *note in items:
+        if value is None:
+            text = "-"
+        elif isinstance(value, int):
+            text = str(value)
+        else:
+            text = f"{value:.1f}"
+        parts.append(f"{name} {text}{''.join(note)}")
+    return "  [計測] " + " / ".join(parts) + f" {unit}"
 
 
 def content_hash(values):
@@ -259,10 +268,13 @@ def load_settings(path):
 
 def call(fn, tries=20, wait=0.25):
     """COM の呼び出し。Excel が取り込み中なら少し待ってやり直す。"""
+    global busy_rejections
     for i in range(tries):
         try:
             return fn()
         except Exception as e:  # noqa: BLE001
+            if getattr(e, "hresult", None) in BUSY_HRESULTS:
+                busy_rejections += 1
             if getattr(e, "hresult", None) in BUSY_HRESULTS and i < tries - 1:
                 time.sleep(wait)
                 continue
@@ -327,6 +339,11 @@ class Pending:
         self.ready = None       # 書き込み完了とみなした時刻
         self.save_secs = None   # SaveCopyAs にかかった秒数
         self.close_secs = None  # ブックを閉じて Excel を終了するまでの秒数
+        self.anesthesia_secs = None  # 書き込み完了から麻酔の欄を読み終えるまでの秒数
+        self.busy_found = busy_rejections  # 見つけた時点の断られた回数（通算）
+        self.busy_ready = None  # 書き込み完了とみなした時点の断られた回数（通算）
+        self.busy_done = None   # 片付けた時点の断られた回数（通算）
+        self.late_failures = 0  # 書き込み完了のあと、やり直しても読めなかった回数
 
 
 class Watcher:
@@ -377,6 +394,8 @@ class Watcher:
 
     def done(self, hwnd, skip=False):
         self.last_pending = self.pending.pop(hwnd, None)
+        if self.last_pending is not None:
+            self.last_pending.busy_done = busy_rejections
         self.finished += 1
         self.last_done = hwnd
         if skip:  # 同じブックを何度も保存しないように、この Excel はもう見ない
@@ -388,6 +407,8 @@ class Watcher:
             values = call(lambda: p.wb.Worksheets(DATA_SHEET).UsedRange.Value)
         except Exception:  # noqa: BLE001
             p.failures += 1
+            if p.ready is not None:
+                p.late_failures += 1
             if p.failures >= MAX_FAILURES:
                 print("※ 開いた Excel を読み取れなかったので飛ばしました。この患者は手で保存してください。")
                 self.done(hwnd, skip=True)
@@ -398,6 +419,7 @@ class Watcher:
             return
         if p.ready is None:
             p.ready = time.monotonic()
+            p.busy_ready = busy_rejections
         if self.end_on_repeat and p.last_hash == self.last_seen:
             self.repeated = True  # 一覧の下の空いた行を右クリックすると、最後の患者がもう一度開く
             self.close(hwnd, p)
@@ -407,7 +429,10 @@ class Watcher:
             b14, c14 = (call(lambda a=a: sheet.Range(a).Value) for a in ANESTHESIA_CELLS)
         except Exception:  # noqa: BLE001
             p.failures += 1  # 次の回に読み直す
+            p.late_failures += 1
             return
+        if p.anesthesia_secs is None:
+            p.anesthesia_secs = time.monotonic() - p.ready
         self.last_seen = p.last_hash
         if is_excluded(b14, c14):
             self.excluded += 1
@@ -794,8 +819,9 @@ def auto_run(folder, dialog, grid, settings):
         before, saved_before, excluded_before = watcher.finished, watcher.count, watcher.excluded
         clicked = time.monotonic()
         if timing is not None:
-            items, gone = timing
+            items, counts, gone = timing
             print(timing_line(items + [("次の行へ", clicked - gone)]))
+            print(timing_line(counts, unit="回"))
             timing = None
         mouse.right_click(coords=point)
         if not choose_preview(pid):
@@ -815,11 +841,13 @@ def auto_run(folder, dialog, grid, settings):
         closing = time.monotonic()
         closed = wait_closed(watcher.last_done)
         gone = time.monotonic()
-        timing = (patient_timing(watcher.last_pending, clicked, chosen, closing, gone, closed), gone)
+        p = watcher.last_pending
+        timing = (patient_timing(p, clicked, chosen, closing, gone, closed), patient_counts(p), gone)
     else:
         print(f"一覧の最後まで（{total} 人分）処理しました。")
     if timing is not None:
         print(timing_line(timing[0]))
+        print(timing_line(timing[1], unit="回"))
     return watcher.count, watcher.excluded
 
 
@@ -831,10 +859,28 @@ def patient_timing(p, clicked, chosen, closing, gone, closed):
         ("メニュー", chosen - clicked),
         ("Excel が開くまで", None if found is None else found - chosen),
         ("書き込み完了", None if found is None or ready is None else ready - found),
+        ("麻酔の欄", p.anesthesia_secs if p else None),
         ("保存", p.save_secs if p else None),
         ("閉じる", p.close_secs if p else None),
         ("画面が消えるまで", gone - closing, "" if closed else "（時間切れ）"),
         ("合計", gone - clicked),
+    ]
+
+
+def patient_counts(p):
+    """1 人分の、Excel に断られた回数と読めなかった回数（timing_line に unit="回" で渡す形）。"""
+    def diff(a, b):
+        return None if a is None or b is None else a - b
+
+    if p is None:
+        return [("断られた 完了前", None), ("完了後", None), ("読めなかった", None)]
+    end = p.busy_done if p.busy_done is not None else busy_rejections
+    if p.busy_ready is None:  # 書き込み完了と判定する前に片付けた
+        return [("断られた 完了前", diff(end, p.busy_found)), ("完了後", None), ("読めなかった", None)]
+    return [
+        ("断られた 完了前", diff(p.busy_ready, p.busy_found)),
+        ("完了後", diff(end, p.busy_ready)),
+        ("読めなかった", p.late_failures),
     ]
 
 
