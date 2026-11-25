@@ -310,6 +310,49 @@ class AnalyzeGridTest(unittest.TestCase):
             self.analyze(pixels, 0)  # 外枠の上
 
 
+class RowColorTest(unittest.TestCase):
+    """送った右クリックで選ばれた行（青）が移ったかを、行ごとの色で確かめる。"""
+
+    def layout(self, pixels, first_y):
+        row_top, height, _ = main.analyze_grid(main.row_colors(pixels), first_y)
+        return {"x": 60, "y": row_top + height / 2, "row_height": height}
+
+    def test_selected_row(self):
+        pixels, top = grid_pixels([BLUE, WHITE, PINK])
+        layout = self.layout(pixels, top + 10)
+        colors = main.row_colors(pixels)
+        self.assertEqual(main.row_color(colors, layout, 0), BLUE)
+        self.assertEqual(main.row_color(colors, layout, 1), WHITE)
+        self.assertEqual(main.row_color(colors, layout, 2), PINK)
+
+    def test_selection_moved(self):
+        pixels, top = grid_pixels([BLUE, WHITE, WHITE], row_height=15)
+        layout = self.layout(pixels, top + 7)
+        moved, _ = grid_pixels([WHITE, BLUE, WHITE], row_height=15)
+        colors = main.row_colors(moved)
+        self.assertEqual(main.row_color(colors, layout, 1), BLUE)
+        self.assertEqual(main.row_color(colors, layout, 0), WHITE)
+
+    def test_selection_covering_line(self):
+        pixels, top = grid_pixels([BLUE, WHITE, WHITE], blue_covers_line=True)
+        layout = self.layout(pixels, top + 10)
+        colors = main.row_colors(pixels)
+        self.assertEqual(main.row_color(colors, layout, 0), BLUE)
+        self.assertEqual(main.row_color(colors, layout, 1), WHITE)
+
+    def test_dense_text(self):
+        pixels, top = grid_pixels([BLUE, WHITE])
+        layout = self.layout(pixels, top + 10)
+        for y in range(top + 25, top + 35):  # 2 行目の大半が文字だらけ（読めない列）
+            pixels[y] = [BORDER] * 2 + [WHITE] * 26 + [BLACK] * 25 + [BLUE] * 25 + [BORDER] * 2
+        colors = main.row_colors(pixels)
+        self.assertEqual(main.row_color(colors, layout, 1), WHITE)  # 残りの列で決まる
+
+    def test_no_color(self):
+        layout = {"x": 60, "y": 10, "row_height": 20}
+        self.assertIsNone(main.row_color([None] * 40, layout, 0))
+
+
 class ExcludeTest(unittest.TestCase):
     def test_only_local_anesthesia_alone(self):
         self.assertTrue(main.is_excluded("局所麻酔", None))
