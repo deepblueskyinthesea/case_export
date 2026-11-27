@@ -648,7 +648,7 @@ def post_right_click(grid, point):
     """マウスを動かさずに、患者一覧のその点（画面座標）へ右クリックの知らせを送る。
 
     ほかの画面に隠れていても届く。送るだけなので、メニューが出たかは find_menu で確かめる。
-    SendMessage だとメニューが閉じるまで戻らないので PostMessage で送る。
+    SendMessage だとメニューが閉じるまで戻らないので PostMessage で送る。送り先の部品の種類名を返す。
     """
     import ctypes
     from ctypes import wintypes
@@ -672,14 +672,16 @@ def post_right_click(grid, point):
     win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, lparam)
     win32gui.PostMessage(target, win32con.WM_RBUTTONDOWN, win32con.MK_RBUTTON, lparam)
     win32gui.PostMessage(target, win32con.WM_RBUTTONUP, 0, lparam)
+    return win32gui.GetClassName(target)
 
 
 def try_post_click(grid, layout, pid):
     """送った右クリックで、マウスのある行ではなく送った行が選ばれるかを 2 行目で試す。
 
     read_rows の直後（1 行目が選ばれて青く、マウスは 1 行目の上）に呼ぶ。2 行目へ右クリックを送り、
-    メニューが出たら閉じて、青い行が 2 行目に移ったかを画面の色で確かめる。移れば True。
-    電子カルテがマウスの位置で行を決めているなら 1 行目のままなので False（マウスで右クリックする）。
+    メニューが出たら閉じて、青い行が 2 行目に移ったかを画面の色で確かめる。
+    電子カルテがマウスの位置で行を決めているなら 1 行目のままなので使えない（マウスで右クリックする）。
+    (使えるか, 説明) を返す。説明は通らなかった理由と送り先の部品の種類名・行の色の数値（患者情報は含まない）。
     """
     import win32gui
     from pywinauto import keyboard
@@ -688,23 +690,32 @@ def try_post_click(grid, layout, pid):
     before = row_colors(capture(rect))
     selected = row_color(before, layout, 0)
     point = row_point(layout, rect, 1)
-    if selected is None or point is None or row_color(before, layout, 1) == selected:
-        return False
-    post_right_click(grid, point)
+    if selected is None:
+        return False, "1 行目（選ばれた行）の色を読めなかった"
+    if point is None:
+        return False, "2 行目が一覧の下端にかかっていた"
+    if row_color(before, layout, 1) == selected:
+        return False, f"2 行目が 1 行目と同じ色だった（{selected}）"
+    target = post_right_click(grid, point)
     end = time.monotonic() + MENU_TIMEOUT
     while find_menu(pid) is None:
         if time.monotonic() >= end:
-            return False
+            return False, f"送った右クリックでメニューが出なかった（送り先: {target}）"
         time.sleep(0.1)
     keyboard.send_keys("{ESC}")  # 試しなので選ばずに閉じる（ダイアログは前面にある）
     end = time.monotonic() + MENU_TIMEOUT
     while find_menu(pid) is not None:
         if time.monotonic() >= end:
-            return False
+            return False, f"メニューを閉じられなかった（送り先: {target}）"
         time.sleep(0.1)
     time.sleep(0.5)
     after = row_colors(capture(rect))
-    return row_color(after, layout, 1) == selected and row_color(after, layout, 0) != selected
+    if row_color(after, layout, 1) == selected and row_color(after, layout, 0) != selected:
+        return True, f"送り先: {target}"
+    colors = (f"選ばれた色 {selected}、試す前 1 行目 {row_color(before, layout, 0)}・2 行目 "
+              f"{row_color(before, layout, 1)}、試した後 1 行目 {row_color(after, layout, 0)}・2 行目 "
+              f"{row_color(after, layout, 1)}")
+    return False, f"青い行が 2 行目に移らなかった（送り先: {target}。{colors}）"
 
 
 def find_menu(pid):
@@ -877,11 +888,16 @@ def auto_run(folder, dialog, grid, settings):
     print(f"患者一覧: {total} 人分の行を見つけました。")
     watcher = Watcher(folder, end_on_repeat=True)
     pid = win32process.GetWindowThreadProcessId(dialog)[1]
-    posting = total >= 2 and try_post_click(grid, layout, pid)  # マウスを動かさずに右クリックできるか
+    if total >= 2:  # マウスを動かさずに右クリックできるか
+        posting, detail = try_post_click(grid, layout, pid)
+    else:
+        posting, detail = False, "1 人なので試さなかった"
     if posting:
+        print(f"送った右クリックを使えます（{detail}）。")
         print("ここからはマウスを動かしたり、ほかの画面を見たりしてかまいません"
               "（Excel が前に出てくるので、文字の入力は避けてください）。")
     else:
+        print(f"※ 送った右クリックは使えませんでした（{detail}）。")
         print("マウスで右クリックします。終わるまでマウスとキーボードに触らないでください。")
     last_pos = None
     timing = None  # 直前の患者の計測（次の行を右クリックしたときに「次の行へ」を足して表示する）
