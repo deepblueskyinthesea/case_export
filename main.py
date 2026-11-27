@@ -6,8 +6,8 @@
   3. 初回（と表示の拡大率を変えたとき）は、1 行目の位置を測る（マウスを置いて Enter。settings.json に記録）
   4. Enter で開始すると、1 行目を選んで一覧の色から行の高さと人数を読み取り、
      1 行目から順に右クリック →「発行プレビュー」→ 保存して Excel を閉じるを人数分繰り返す。
-     右クリックは、2 行目で試して使えれば、患者一覧へ知らせを送る（方法 1: マウスを動かさない。
-     方法 2: カーソルを一瞬だけその行へ移して戻す。どちらも処理中にマウスやほかの画面を使える）。
+     右クリックは、2 行目で試して使えれば、カーソルを一瞬だけその行へ移して固定し、患者一覧へ右クリックの
+     知らせを送って戻す（カーソルを一瞬借りる方法。処理中にマウスやほかの画面を使える）。
      使えなければマウスで右クリックし、マウスを動かすと止まる。一覧を読み取れなければ半自動に切り替える。
 ダイアログに患者一覧が見つからないときは、第 2 段階の半自動（Excel を見張って保存するだけ）に切り替える。
 
@@ -59,9 +59,9 @@ MOVE_ROWS = 3        # マウスがこの行数分より遠くへ動いたら止
 MAX_ROWS = 100       # 念のための上限（一覧は最大 40 人くらい。ダイアログを広げて画面いっぱいでも 70 行ほど）
 DIALOG_SETTLE = 2    # ダイアログが出てから一覧が埋まるまで待つ秒数
 MENU_TIMEOUT = 5     # 右クリックしてからメニューが出るまで待つ秒数
-CLIP_SECONDS = 1     # 方法 2 でカーソルをその場に固定しておく上限の秒数（メニューが出たらすぐ外す）
-STILL_SECONDS = 0.3  # 方法 2 でカーソルが動かされたとき、マウスがこの秒数止まるのを待ってやり直す
-MOVE_RETRIES = 20    # 方法 2 でカーソルが動かされ続けたら、この回数で止める
+CLIP_SECONDS = 1     # カーソルを借りる間、カーソルをその場に固定しておく上限の秒数（メニューが出たらすぐ外す）
+STILL_SECONDS = 0.3  # カーソルを借りる方法でカーソルが動かされたとき、マウスがこの秒数止まるのを待ってやり直す
+MOVE_RETRIES = 20    # カーソルを借りる方法でカーソルが動かされ続けたら、この回数で止める
 EXCEL_TIMEOUT = 60   # 発行プレビューを押してから Excel を保存し終えるまで待つ秒数
 CLOSE_TIMEOUT = 10   # 保存した Excel の画面が消えるまで待つ秒数
 
@@ -648,11 +648,11 @@ def grid_visible_at(grid, point):
     return hwnd == grid or bool(win32gui.IsChild(grid, hwnd))
 
 
-def post_click(grid, point, left=False):
-    """マウスを動かさずに、患者一覧のその点（画面座標）へ右クリックの知らせを送る。
+def post_click(grid, point):
+    """患者一覧のその点（画面座標）へ右クリックの知らせを送る。
 
-    left なら先に左クリックの知らせも送る。ほかの画面に隠れていても届く。送るだけなので、
-    メニューが出たかは find_menu で確かめる。SendMessage だとメニューが閉じるまで戻らないので
+    ほかの画面に隠れていても届く。ただし電子カルテは送った位置ではなく本物のカーソルの位置で行を決める
+    ので、カーソルは open_menu で先にその点へ移しておく。送るだけなので、メニューが出たかは find_menu で確かめる。SendMessage だとメニューが閉じるまで戻らないので
     PostMessage で送る。送り先の部品の種類名を返す。
     """
     import ctypes
@@ -675,9 +675,6 @@ def post_click(grid, point, left=False):
     x, y = win32gui.ScreenToClient(target, point)
     lparam = win32api.MAKELONG(x & 0xFFFF, y & 0xFFFF)
     win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, lparam)
-    if left:
-        win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam)
-        win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, lparam)
     win32gui.PostMessage(target, win32con.WM_RBUTTONDOWN, win32con.MK_RBUTTON, lparam)
     win32gui.PostMessage(target, win32con.WM_RBUTTONUP, 0, lparam)
     return win32gui.GetClassName(target)
@@ -750,35 +747,29 @@ def wait_still(timeout=10):
             return
 
 
-def open_menu(grid, point, pid, method):
-    """method の送り方で point へ右クリックを送り、メニューが出るまで待つ。(出たか, 説明) を返す。
+def open_menu(grid, point, pid):
+    """カーソルを一瞬借りて point へ右クリックし、メニューが出るまで待つ。(出たか, 説明) を返す。
 
-    方法 1 は左クリックと右クリックの知らせを送るだけ。方法 2 は本物のカーソルをその点へ移してから送り、
-    メニューが出たらカーソルを元の位置に戻す（電子カルテはカーソルの位置で行を決めるため）。
-    方法 2 の間はカーソルをその点に固定する（長くても CLIP_SECONDS 秒。必ず外す）。
-    方法 2 でメニューが出たときにカーソルが手で動かされていたら、違う行かもしれないのでメニューを閉じ、
+    本物のカーソルをその点へ移して固定してから右クリックの知らせを送り、メニューが出たら固定を外して
+    元の位置に戻す（電子カルテはカーソルの位置で行を決めるため）。固定は長くても CLIP_SECONDS 秒で、必ず外す。
+    メニューが出たときにカーソルが手で動かされていたら、違う行かもしれないのでメニューを閉じ、
     説明を CURSOR_MOVED にする。
     """
     import win32api
 
-    home = cursor_pos() if method == 2 else None
+    home = cursor_pos()
     try:
-        if home is not None:
-            clip_cursor(point)
-            win32api.SetCursorPos(point)
-        target = post_click(grid, point, left=(method == 1))
-        if home is not None:
-            shown = wait_menu(pid, timeout=CLIP_SECONDS)
-            if not shown:  # なかなか出ないので、固定を外して待ち続ける
-                clip_cursor(None)
-                shown = wait_menu(pid, timeout=MENU_TIMEOUT - CLIP_SECONDS)
-        else:
-            shown = wait_menu(pid)
-        moved = home is not None and shown and cursor_pos() != tuple(point)
-    finally:
-        if home is not None:
+        clip_cursor(point)
+        win32api.SetCursorPos(point)
+        target = post_click(grid, point)
+        shown = wait_menu(pid, timeout=CLIP_SECONDS)
+        if not shown:  # なかなか出ないので、固定を外して待ち続ける
             clip_cursor(None)
-            win32api.SetCursorPos(home)
+            shown = wait_menu(pid, timeout=MENU_TIMEOUT - CLIP_SECONDS)
+        moved = shown and cursor_pos() != tuple(point)
+    finally:
+        clip_cursor(None)
+        win32api.SetCursorPos(home)
     if not shown:
         return False, f"送った右クリックでメニューが出なかった（送り先: {target}）"
     if moved:
@@ -788,47 +779,37 @@ def open_menu(grid, point, pid, method):
 
 
 def try_post_click(grid, layout, pid):
-    """マウスを動かさずに（方法 2 は一瞬だけ借りて）右クリックして、送った行が選ばれるかを 2 行目で試す。
+    """カーソルを一瞬借りる方法で、送った行が選ばれるかを 2 行目で試す。
 
-    read_rows の直後（1 行目が選ばれて青く、マウスは 1 行目の上）に呼ぶ。方法 1、方法 2 の順に、
-    2 行目へ右クリックを送ってメニューが出たら閉じ、青い行が 2 行目に移ったかを画面の色で確かめる。
-    電子カルテがマウスの位置で行を決めているなら、方法 1 では 1 行目のままになる。
-    (使える方法（使えなければ 0）, 説明) を返す。説明は方法ごとの通らなかった理由と送り先の部品の
-    種類名・行の色の数値（患者情報は含まない）。
+    read_rows の直後（1 行目が選ばれて青く、マウスは 1 行目の上）に呼ぶ。2 行目へ右クリックを送って
+    メニューが出たら閉じ、青い行が 2 行目に移ったかを画面の色で確かめる。
+    (使えるか, 説明) を返す。説明は通らなかった理由と送り先の部品の種類名・行の色の数値（患者情報は含まない）。
     """
     import win32gui
 
     rect = win32gui.GetWindowRect(grid)
     point = row_point(layout, rect, 1)
     if point is None:
-        return 0, "2 行目が一覧の下端にかかっていた"
-    reasons = []
-    for method in (1, 2):
-        before = row_colors(capture(rect))
-        selected = row_color(before, layout, 0)
-        if selected is None:
-            reasons.append(f"方法 {method}: 1 行目（選ばれた行）の色を読めなかった")
-            break
-        if row_color(before, layout, 1) == selected:
-            reasons.append(f"方法 {method}: 2 行目が 1 行目と同じ色だった（{selected}）")
-            break
-        shown, detail = open_menu(grid, point, pid, method)
-        if not shown:
-            reasons.append(f"方法 {method}: {detail}")
-            if find_menu(pid) is not None and not close_menu(pid, keys=True):
-                break
-            continue
-        if not close_menu(pid, keys=True):  # 試しなので選ばずに閉じる（ダイアログは前面にある）
-            reasons.append(f"方法 {method}: メニューを閉じられなかった（{detail}）")
-            break
-        time.sleep(0.5)
-        after = row_colors(capture(rect))
-        if row_color(after, layout, 1) == selected and row_color(after, layout, 0) != selected:
-            return method, f"方法 {method}。{detail}"
-        reasons.append(f"方法 {method}: 青い行が 2 行目に移らなかった（{detail}。選ばれた色 {selected}、"
-                       f"試す前 1 行目 {row_color(before, layout, 0)}・2 行目 {row_color(before, layout, 1)}、"
-                       f"試した後 1 行目 {row_color(after, layout, 0)}・2 行目 {row_color(after, layout, 1)}）")
-    return 0, "／".join(reasons)
+        return False, "2 行目が一覧の下端にかかっていた"
+    before = row_colors(capture(rect))
+    selected = row_color(before, layout, 0)
+    if selected is None:
+        return False, "1 行目（選ばれた行）の色を読めなかった"
+    if row_color(before, layout, 1) == selected:
+        return False, f"2 行目が 1 行目と同じ色だった（{selected}）"
+    shown, detail = open_menu(grid, point, pid)
+    if not shown:
+        close_menu(pid, keys=True)
+        return False, detail
+    if not close_menu(pid, keys=True):  # 試しなので選ばずに閉じる（ダイアログは前面にある）
+        return False, f"メニューを閉じられなかった（{detail}）"
+    time.sleep(0.5)
+    after = row_colors(capture(rect))
+    if row_color(after, layout, 1) == selected and row_color(after, layout, 0) != selected:
+        return True, detail
+    return False, (f"青い行が 2 行目に移らなかった（{detail}。選ばれた色 {selected}、"
+                   f"試す前 1 行目 {row_color(before, layout, 0)}・2 行目 {row_color(before, layout, 1)}、"
+                   f"試した後 1 行目 {row_color(after, layout, 0)}・2 行目 {row_color(after, layout, 1)}）")
 
 
 def find_menu(pid):
@@ -1001,17 +982,16 @@ def auto_run(folder, dialog, grid, settings):
     print(f"患者一覧: {total} 人分の行を見つけました。")
     watcher = Watcher(folder, end_on_repeat=True)
     pid = win32process.GetWindowThreadProcessId(dialog)[1]
-    if total >= 2:  # マウスを動かさずに右クリックできるか
+    if total >= 2:  # カーソルを一瞬借りる方法を使えるか
         posting, detail = try_post_click(grid, layout, pid)
     else:
-        posting, detail = 0, "1 人なので試さなかった"
+        posting, detail = False, "1 人なので試さなかった"
     if posting:
-        print(f"送った右クリックを使えます（{detail}）。")
-        print("ここからはマウスを動かしたり、ほかの画面を見たりしてかまいません"
-              + ("（1 人ごとにカーソルが一瞬だけ一覧へ飛びます。" if posting == 2 else "（")
-              + "Excel が前に出てくるので、文字の入力は避けてください）。")
+        print(f"カーソルを一瞬借りる方法で右クリックします（{detail}）。")
+        print("ここからはマウスを動かしたり、ほかの画面を見たりしてかまいません（1 人ごとにマウスが一瞬止まります。"
+              "Excel が前に出てくるので、文字の入力は避けてください）。")
     else:
-        print(f"※ 送った右クリックは使えませんでした（{detail}）。")
+        print(f"※ カーソルを一瞬借りる方法は使えませんでした（{detail}）。")
         print("マウスで右クリックします。終わるまでマウスとキーボードに触らないでください。")
     last_pos = None
     timing = None  # 直前の患者の計測（次の行を右クリックしたときに「次の行へ」を足して表示する）
@@ -1039,19 +1019,19 @@ def auto_run(folder, dialog, grid, settings):
             print(timing_line(counts, unit="回"))
             timing = None
         if posting:
-            for attempt in range(MOVE_RETRIES if posting == 2 else 1):  # 方法 2 はカーソルが動かされたらやり直す
+            for attempt in range(MOVE_RETRIES):  # カーソルが動かされたらやり直す
                 if attempt:
                     wait_still()
-                shown, detail = open_menu(grid, point, pid, posting)
+                shown, detail = open_menu(grid, point, pid)
                 if shown or detail != CURSOR_MOVED or find_menu(pid) is not None:
                     break
             if not shown and detail == CURSOR_MOVED and find_menu(pid) is None:
                 print(f"※ {row} 行目で、カーソルが動かされ続けた（{MOVE_RETRIES} 回）ので止めました。")
                 break
             if not shown or not choose_preview(pid):
-                print(f"※ {row} 行目で送った右クリックを使えなかったので（{detail}）、マウスで右クリックします"
+                print(f"※ {row} 行目でカーソルを一瞬借りる方法を使えなかったので（{detail}）、マウスで右クリックします"
                       "（ここからはマウスとキーボードに触らないでください）。")
-                posting = 0
+                posting = False
                 bring_to_front(dialog)
                 time.sleep(0.5)
                 if not close_menu(pid, keys=True):
