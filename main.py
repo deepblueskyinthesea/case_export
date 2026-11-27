@@ -59,6 +59,9 @@ MOVE_ROWS = 3        # マウスがこの行数分より遠くへ動いたら止
 MAX_ROWS = 100       # 念のための上限（一覧は最大 40 人くらい。ダイアログを広げて画面いっぱいでも 70 行ほど）
 DIALOG_SETTLE = 2    # ダイアログが出てから一覧が埋まるまで待つ秒数
 MENU_TIMEOUT = 5     # 右クリックしてからメニューが出るまで待つ秒数
+CLIP_SECONDS = 1     # 方法 2 でカーソルをその場に固定しておく上限の秒数（メニューが出たらすぐ外す）
+STILL_SECONDS = 0.3  # 方法 2 でカーソルが動かされたとき、マウスがこの秒数止まるのを待ってやり直す
+MOVE_RETRIES = 20    # 方法 2 でカーソルが動かされ続けたら、この回数で止める
 EXCEL_TIMEOUT = 60   # 発行プレビューを押してから Excel を保存し終えるまで待つ秒数
 CLOSE_TIMEOUT = 10   # 保存した Excel の画面が消えるまで待つ秒数
 
@@ -717,30 +720,70 @@ def close_menu(pid, keys=False):
     return wait_menu(pid, shown=False)
 
 
+CURSOR_MOVED = "メニューが出る前にカーソルが動かされた"
+
+
+def clip_cursor(point=None):
+    """カーソルを point の 1 点に固定する（手でマウスを動かしても動かない）。None なら固定を外す。"""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    user32.ClipCursor.argtypes = [ctypes.POINTER(wintypes.RECT)]
+    if point is None:
+        user32.ClipCursor(None)
+    else:
+        x, y = point
+        user32.ClipCursor(ctypes.byref(wintypes.RECT(x, y, x + 1, y + 1)))
+
+
+def wait_still(timeout=10):
+    """マウスが STILL_SECONDS 秒動かなくなるまで待つ（長くても timeout 秒）。"""
+    end = time.monotonic() + timeout
+    last, since = cursor_pos(), time.monotonic()
+    while time.monotonic() < end:
+        time.sleep(0.05)
+        now = cursor_pos()
+        if now != last:
+            last, since = now, time.monotonic()
+        elif time.monotonic() - since >= STILL_SECONDS:
+            return
+
+
 def open_menu(grid, point, pid, method):
     """method の送り方で point へ右クリックを送り、メニューが出るまで待つ。(出たか, 説明) を返す。
 
     方法 1 は左クリックと右クリックの知らせを送るだけ。方法 2 は本物のカーソルをその点へ移してから送り、
     メニューが出たらカーソルを元の位置に戻す（電子カルテはカーソルの位置で行を決めるため）。
-    方法 2 でメニューが出たときにカーソルが手で動かされていたら、違う行かもしれないのでメニューを閉じる。
+    方法 2 の間はカーソルをその点に固定する（長くても CLIP_SECONDS 秒。必ず外す）。
+    方法 2 でメニューが出たときにカーソルが手で動かされていたら、違う行かもしれないのでメニューを閉じ、
+    説明を CURSOR_MOVED にする。
     """
     import win32api
 
     home = cursor_pos() if method == 2 else None
-    if home is not None:
-        win32api.SetCursorPos(point)
     try:
+        if home is not None:
+            clip_cursor(point)
+            win32api.SetCursorPos(point)
         target = post_click(grid, point, left=(method == 1))
-        shown = wait_menu(pid)
+        if home is not None:
+            shown = wait_menu(pid, timeout=CLIP_SECONDS)
+            if not shown:  # なかなか出ないので、固定を外して待ち続ける
+                clip_cursor(None)
+                shown = wait_menu(pid, timeout=MENU_TIMEOUT - CLIP_SECONDS)
+        else:
+            shown = wait_menu(pid)
         moved = home is not None and shown and cursor_pos() != tuple(point)
     finally:
         if home is not None:
+            clip_cursor(None)
             win32api.SetCursorPos(home)
     if not shown:
         return False, f"送った右クリックでメニューが出なかった（送り先: {target}）"
     if moved:
         close_menu(pid)
-        return False, "メニューが出る前にカーソルが動かされた"
+        return False, CURSOR_MOVED
     return True, f"送り先: {target}"
 
 
@@ -996,10 +1039,15 @@ def auto_run(folder, dialog, grid, settings):
             print(timing_line(counts, unit="回"))
             timing = None
         if posting:
-            for _ in range(3 if posting == 2 else 1):  # 方法 2 はカーソルが動かされたらやり直す
+            for attempt in range(MOVE_RETRIES if posting == 2 else 1):  # 方法 2 はカーソルが動かされたらやり直す
+                if attempt:
+                    wait_still()
                 shown, detail = open_menu(grid, point, pid, posting)
-                if shown or find_menu(pid) is not None:
+                if shown or detail != CURSOR_MOVED or find_menu(pid) is not None:
                     break
+            if not shown and detail == CURSOR_MOVED and find_menu(pid) is None:
+                print(f"※ {row} 行目で、カーソルが動かされ続けた（{MOVE_RETRIES} 回）ので止めました。")
+                break
             if not shown or not choose_preview(pid):
                 print(f"※ {row} 行目で送った右クリックを使えなかったので（{detail}）、マウスで右クリックします"
                       "（ここからはマウスとキーボードに触らないでください）。")
