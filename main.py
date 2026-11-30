@@ -3,7 +3,9 @@
 使い方（院内の Windows 端末で、電子カルテを開いた状態で）:
   1. main.exe を起動する（前回の NNN.xls を消してよいか聞かれるので Enter）
   2. 手術予定表発行ダイアログを手で開く（「手術依頼箋出力」ボタン。先に開いておいてもよい）
-  3. 初回（と表示の拡大率を変えたとき）は、1 行目の位置を測る（マウスを置いて Enter。settings.json に記録）
+  3. 1 行目の位置を測る（マウスを置いて Enter）。ふだんは毎回測り、settings.json は読みも作りもしない
+     （週ごとにダイアログの大きさが変わるため）。main_settings.bat（main.exe --settings）から起動したときだけ、
+     settings.json があれば使い、なければ測って記録する（拡大率が変わったら測り直す）
   4. Enter で開始すると、1 行目を選んで一覧の色から行の高さと人数を読み取り、
      1 行目から順に右クリック →「発行プレビュー」→ 保存して Excel を閉じるを人数分繰り返す。
      右クリックは、2 行目で試して使えれば、カーソルを一瞬だけその行へ移して固定し、患者一覧へ右クリックの
@@ -46,6 +48,8 @@ MENU_ITEM = "発行プレビュー"
 SETTINGS_NAME = "settings.json"  # 1 行目の位置（main.exe と同じフォルダ）
 SETTINGS_VERSION = 2  # 1 は行番号を数えて測っていた形式（測り直す）
 SETTINGS_KEYS = ("dpi", "x", "y")
+SETTINGS_OPTION = "--settings"  # これを付けて起動したときだけ settings.json を使う（main_settings.bat）
+SETTINGS_BAT = "main_settings.bat"
 MIN_ROW_HEIGHT = 5   # これより低い行は読み間違いとみなす
 # 患者一覧の色の読み取り（横一列ごとの「一番多い色」を上から並べて、行・区切り線・下の空きを見分ける）
 BORDER_INSET = 3      # 一覧の外枠として読み飛ばす幅（px）
@@ -611,9 +615,19 @@ def measure(grid, dpi):
             print(f"※ {e}。もう一度測ります。")
 
 
-def ensure_settings(grid):
+def wants_settings(argv):
+    """起動の指定に SETTINGS_OPTION があるか（settings.json を使うか）。"""
+    return SETTINGS_OPTION in argv[1:]
+
+
+def ensure_settings(grid, use_file):
+    """1 行目の位置を返す。use_file でなければ settings.json を読まず作らず、毎回測る。"""
     path = program_dir() / SETTINGS_NAME
     dpi = system_dpi()
+    if not use_file:
+        if path.exists():
+            print(f"{path.name} は使いません（使うときは {SETTINGS_BAT} から起動してください）。")
+        return measure(grid, dpi)
     settings = load_settings(path)
     if settings is not None and settings["dpi"] == dpi:
         print(f"1 行目の位置は {path.name} を使います（測り直すときはこのファイルを削除してください）。")
@@ -1102,14 +1116,17 @@ def patient_counts(p):
     ]
 
 
-def run(folder):
-    """自動で全患者を処理する。患者一覧が見つからなければ半自動に切り替える。(保存, 除外) の件数を返す。"""
+def run(folder, use_file=False):
+    """自動で全患者を処理する。患者一覧が見つからなければ半自動に切り替える。(保存, 除外) の件数を返す。
+
+    use_file なら 1 行目の位置に settings.json を使う（なければ測って記録する）。
+    """
     dialog = wait_dialog()
     grid = find_grid(dialog)
     if grid is None:
         print("※ 手術予定表発行ダイアログの患者一覧が見つかりませんでした。半自動に切り替えます。")
         return watch(folder)
-    settings = ensure_settings(grid)
+    settings = ensure_settings(grid, use_file)
     input("Enter で自動処理を始めます。次の案内が出るまでマウスとキーボードに触らないでください: ")
     result = auto_run(folder, dialog, grid, settings)
     if result is None:
@@ -1160,7 +1177,7 @@ def main():
         return 1
 
     try:
-        count, excluded = run(folder)
+        count, excluded = run(folder, wants_settings(sys.argv))
     except KeyboardInterrupt:
         print("\n中止しました。")
         return 1

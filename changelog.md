@@ -1,3 +1,17 @@
+## case-export v0.2.1
+
+### 変更点
+
+- ふだんの起動（`main.exe`をダブルクリック）では`settings.json`を読まず作らず、毎回1行目の位置を測るようにした（週ごとに手術予定表発行ダイアログの大きさが変わり、記録した位置がずれて、毎回`settings.json`を削除してから起動する必要があったため）
+- 位置を記録して使いたいときのために`main_settings.bat`を追加した（`main.exe --settings`で起動する。`settings.json`があれば使い、なければ測って記録する。拡大率が変わったら測り直す）
+- `build.bat`で`main`をビルドしたとき、`main_settings.bat`を`dist\main.dist`にコピーするようにした
+
+### 注意事項
+
+- ふだんの起動では、`main.exe`と同じフォルダに`settings.json`があっても使いません（「settings.json は使いません」と出ます。消さなくてかまいません）
+- `main_settings.bat`は`main.exe`と同じフォルダに置いたまま使ってください
+- `main_settings.bat`から起動していて位置が合わなくなったら、`settings.json`を削除してください
+
 ## case-export v0.2.0
 
 ### 変更点

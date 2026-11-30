@@ -195,6 +195,11 @@ class SettingsTest(unittest.TestCase):
         self.assertTrue(main.moved_far((100, 100), (100, 161), 20))
         self.assertTrue(main.moved_far((100, 100), (40, 100), 19.5))
 
+    def test_wants_settings(self):
+        self.assertFalse(main.wants_settings(["main.exe"]))  # ふだん（ダブルクリック）は毎回測る
+        self.assertTrue(main.wants_settings(["main.exe", "--settings"]))  # main_settings.bat
+        self.assertFalse(main.wants_settings(["--settings"]))  # 先頭は exe の名前
+
     def test_load_settings(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / main.SETTINGS_NAME

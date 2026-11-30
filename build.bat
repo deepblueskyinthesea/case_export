@@ -38,6 +38,8 @@ echo [4/4] Building with Nuitka (the first run may take 10+ minutes) ...
 rem Nuitka may fail with "getWindowsShortPathName" if the work folder does not exist yet.
 if not exist "dist\%SCRIPT%.build" mkdir "dist\%SCRIPT%.build"
 "%PY%" -m nuitka --standalone --windows-console-mode=force --assume-yes-for-downloads --remove-output --output-dir=dist --include-package=comtypes --include-package=pywinauto "%SCRIPT%.py" || goto :error
+rem main_settings.bat starts main.exe with --settings (use settings.json); put it next to main.exe.
+if /i "%SCRIPT%"=="main" copy /y "main_settings.bat" "dist\main.dist\" >nul || goto :error
 
 echo.
 echo Done: dist\%SCRIPT%.dist\%SCRIPT%.exe
